@@ -1,0 +1,233 @@
+name: windows-rdp
+
+run-name: "mdrg windows-rdp agent-${{ inputs.agent || '42' }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      agent:
+        description: "Agent number 40 or 42-60 (41 is on PS4; Tailscale hostname agent-<n>; MDRG shared board aminegold1970-bot/MyDystopianRobotGirlfriend-Unity-IOS)"
+        required: false
+        default: "42"
+        type: string
+      username:
+        description: Windows RDP username
+        required: false
+        default: RDP
+      password:
+        description: >-
+          Windows RDP password. Optional override; when omitted the workflow
+          uses the repository secret RDP_PASSWORD. No credential is stored in
+          this workflow file.
+        required: false
+
+# Least-privilege permissions for this workflow:
+# - contents: write: agent-kit/checkpoint.py creates/uploads release assets on
+#   the agent-state release in this repository using github.token.
+# - actions: write: the quota-recovery.ps1 watchdog running on the runner
+#   dispatches replacement windows-rdp runs with github.token.
+# checks: write was only used for an optional check-run address display; that
+# PATCH was removed from start-rdp.ps1, so the permission is not requested.
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 350
+
+    steps:
+      - name: Validate agent range for this runner repository
+        shell: pwsh
+        env:
+          AGENT_NUMBER: ${{ inputs.agent }}
+        run: |
+          $raw = "$env:AGENT_NUMBER".Trim()
+          if (-not $raw) { $raw = "42" }
+          $n = 0
+          $ok = $false
+          if ([int]::TryParse($raw, [ref]$n)) { $ok = (($n -eq 40) -or ($n -ge 42 -and $n -le 60)) }
+          if (-not $ok) {
+            throw "This runner repository serves agent numbers 40 and 42-60 (agent-41 is on PS4) (got '$raw')."
+          }
+          "DG_AGENT_NUMBER=$n" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "DG_WORK_DIR=C:\mdrg-w2-a$n" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Agent: agent-$n  workspace: C:\mdrg-w2-a$n"
+
+      - name: Validate RDP credential source
+        shell: pwsh
+        env:
+          RDP_PASSWORD: ${{ inputs.password || secrets.RDP_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
+            throw "RDP password is empty: configure the repository secret RDP_PASSWORD or pass the password input when dispatching windows-rdp."
+          }
+          Write-Host "RDP credential is available (secret value is masked by GitHub Actions)."
+
+      - name: Checkout runner repository (workflow)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          path: runner
+          persist-credentials: false
+
+      - name: Checkout canonical project repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: aminegold1970-bot/MyDystopianRobotGirlfriend-Unity-IOS
+          ref: main
+          token: ${{ secrets.PROJECT_TOKEN }}
+          path: project
+          persist-credentials: false
+
+      - name: Set up Node.js for OpenCode
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "26.15.1"
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Validate fleet scripts (PowerShell 7 + Windows PowerShell 5.1)
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File project/scripts/windows-rdp/validate-scripts.ps1 -Root project
+          if ($LASTEXITCODE -ne 0) { throw "Fleet script validation failed under PowerShell 7" }
+          & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File project/scripts/windows-rdp/validate-scripts.ps1 -Root project -SkipPython
+          if ($LASTEXITCODE -ne 0) { throw "Fleet script validation failed under Windows PowerShell 5.1" }
+          python --version
+
+      - name: Restore saved OpenCode/REA cache
+        id: tools-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        continue-on-error: true
+        with:
+          path: 'C:\npm\prefix'
+          key: mdrg-w2-tools-v1
+
+      - name: Install OpenCode CLI and REA
+        shell: pwsh
+        run: pwsh -NoProfile -File project/scripts/windows-rdp/setup-opencode.ps1
+
+      - name: Save OpenCode/REA cache
+        if: success() && steps.tools-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        continue-on-error: true
+        with:
+          path: 'C:\npm\prefix'
+          key: mdrg-w2-tools-v1
+
+      - name: Configure REA for OpenCode
+        shell: pwsh
+        run: pwsh -NoProfile -File project/scripts/windows-rdp/configure-rea.ps1
+
+      - name: Create RDP user and resolve profile paths
+        shell: pwsh
+        env:
+          RDP_USER: ${{ inputs.username }}
+          RDP_PASSWORD: ${{ inputs.password || secrets.RDP_PASSWORD }}
+        run: |
+          pwsh -NoProfile -File project/scripts/windows-rdp/setup-rdp-user.ps1
+          $user = "$env:RDP_USER".Trim()
+          if (-not $user) { $user = "RDP" }
+          $profile = "C:\Users\$user"
+          try {
+            $u = Get-LocalUser -Name $user -ErrorAction Stop
+            $sid = $u.SID.Value
+            $p = Get-CimInstance Win32_UserProfile -ErrorAction SilentlyContinue | Where-Object { $_.SID -eq $sid -and $_.LocalPath } | Select-Object -First 1
+            if (-not $p -or -not (Test-Path -LiteralPath ([string]$p.LocalPath))) {
+              throw "RDP profile for $user was not created by the warm-up logon (SID $sid)."
+            }
+            $profile = [string]$p.LocalPath
+          } catch {
+            throw
+          }
+          if (-not (Test-Path -LiteralPath $profile)) { throw "Resolved RDP profile directory does not exist: $profile" }
+          "DG_RDP_USER=$user" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "DG_RDP_PROFILE=$profile" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "DG_OPENCODE_DB=$profile\.local\share\opencode\opencode.db" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "DG_DOWNLOADS_DIR=$profile\Downloads" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "DG_CHECKPOINT_STATE_DIR=C:\ProgramData\opencode\checkpoint" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "RDP user=$user profile=$profile"
+
+      - name: Install agent kit into per-agent workspace
+        shell: pwsh
+        run: |
+          $workDir = $env:DG_WORK_DIR
+          Write-Host "Per-agent workspace: $workDir"
+          pwsh -NoProfile -File project/scripts/windows-rdp/install-agent-kit.ps1 -KitDir "$env:GITHUB_WORKSPACE\project\agent-kit" -RdpUser "$env:DG_RDP_USER" -WorkDir "$workDir"
+
+      - name: Baseline and restore agent checkpoint
+        shell: pwsh
+        env:
+          DG_REPO: ${{ github.repository }}
+          DG_CHECKPOINT_TOKEN: ${{ github.token }}
+          DG_RUN_ID: ${{ github.run_id }}
+          DG_RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          $agent = "agent-$env:DG_AGENT_NUMBER-w2"
+          $work = $env:DG_WORK_DIR
+          New-Item -ItemType Directory -Force -Path "C:\ProgramData\opencode\checkpoint", (Split-Path -Parent $env:DG_OPENCODE_DB), $env:DG_DOWNLOADS_DIR | Out-Null
+          $py = (Get-Command python.exe).Source
+          Write-Host "Checkpoint agent=$agent work=$work repo=$env:DG_REPO python=$py"
+          & $py project/agent-kit/checkpoint.py baseline --work $work --agent $agent
+          if ($LASTEXITCODE -ne 0) { throw "checkpoint baseline failed ($LASTEXITCODE)" }
+          & $py project/agent-kit/checkpoint.py restore --work $work --agent $agent
+          if ($LASTEXITCODE -ne 0) { throw "checkpoint restore failed ($LASTEXITCODE)" }
+          $db = $env:DG_OPENCODE_DB
+          if (Test-Path -LiteralPath $db) {
+            try { & icacls.exe $db /grant ("{0}:(M)" -f $env:DG_RDP_USER) /Q | Out-Null } catch {}
+            $len = (Get-Item -LiteralPath $db).Length
+            Write-Host "Keeping restored OpenCode session DB for $agent ($len bytes, workspace=$work)"
+          } else {
+            Write-Host "No restored OpenCode DB for $agent; a fresh session will be created (workspace=$work)"
+          }
+
+      - name: Refresh fleet helpers after checkpoint restore
+        shell: pwsh
+        run: |
+          $work = $env:DG_WORK_DIR
+          $kit = Join-Path $env:GITHUB_WORKSPACE "project\agent-kit"
+          foreach ($rel in @("bin","skills","context")) {
+            $src = Join-Path $kit $rel
+            $dst = Join-Path $work $rel
+            if (-not (Test-Path -LiteralPath $src)) { continue }
+            if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Recurse -Force }
+            Copy-Item -LiteralPath $src -Destination $dst -Recurse -Force
+          }
+          foreach ($f in @("AGENTS.md","AGENTS_GLOBAL.md","SESSION_CONTEXT.md","WAVE2_MISSION.md","checkpoint.py")) {
+            $src = Join-Path $kit $f
+            if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination (Join-Path $work $f) -Force }
+          }
+          # Container repo .git/config carries no token; mdrg-repo-git.py uses an env credential helper.
+          Write-Host "Refreshed fleet helpers into $work"
+
+      - name: Install board-driven watchdog and start OpenCode service
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PROJECT_TOKEN: ${{ secrets.PROJECT_TOKEN }}
+          DG_PROJECT_REPO: aminegold1970-bot/MyDystopianRobotGirlfriend-Unity-IOS
+          RDP_PASSWORD: ${{ inputs.password || secrets.RDP_PASSWORD }}
+        run: |
+          $n = [int]$env:DG_AGENT_NUMBER
+          $workDir = $env:DG_WORK_DIR
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File project/scripts/windows-rdp/setup-agent-automation.ps1 `
+            -WatchdogFile "$env:GITHUB_WORKSPACE\project\scripts\windows-rdp\quota-recovery.ps1" `
+            -CheckpointFile "$env:GITHUB_WORKSPACE\project\agent-kit\checkpoint.py" `
+            -RdpUser "$env:DG_RDP_USER" -RdpPassword "$env:RDP_PASSWORD" `
+            -AgentNumber $n -Repo "${{ github.repository }}" `
+            -ProjectRepo "aminegold1970-bot/MyDystopianRobotGirlfriend-Unity-IOS" `
+            -WorkDir $workDir
+          if ($LASTEXITCODE -ne 0) { throw "setup-agent-automation.ps1 failed ($LASTEXITCODE)" }
+
+      - name: Enable RDP/SSH and join Tailscale as agent-N
+        shell: pwsh
+        env:
+          RDP_PASSWORD: ${{ inputs.password || secrets.RDP_PASSWORD }}
+          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+          FLEET_SSH_PRIVKEY: ${{ secrets.FLEET_SSH_KEY }}
+          FLEET_SSH_PUBKEY: ${{ secrets.FLEET_SSH_PUB }}
+        run: pwsh -NoProfile -File project/scripts/windows-rdp/start-rdp.ps1
